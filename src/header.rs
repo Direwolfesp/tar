@@ -1,4 +1,9 @@
-use std::{fmt::Debug, fs, num::ParseIntError, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    fmt::Debug,
+    fs::{self, Permissions},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
 use crate::{RECORD_SIZE, utils};
 
@@ -46,10 +51,30 @@ pub struct Header {
     posix_header: Option<Posix1988Header>,
 }
 
+impl Default for Header {
+    fn default() -> Self {
+        Self {
+            path: Default::default(),
+            mode: Permissions::from_mode(0o666),
+            uid: Default::default(),
+            gid: Default::default(),
+            file_size: Default::default(),
+            mtime: Default::default(),
+            checksum: Default::default(),
+            type_flag: Default::default(),
+            linked_file: Default::default(),
+            posix_header: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ParseError {
+    #[error("Failed to read archive: {0}")]
+    FileOpenError(#[from] std::io::Error),
+
     #[error("Failed to parse octal ascii number: {0}")]
-    InvalidNumber(#[from] ParseIntError),
+    InvalidNumber(#[from] std::num::ParseIntError),
 
     #[error("File object contains and invalid type flag: {0}")]
     BadFileTypeFlag(#[from] TypeFlagError),
@@ -64,7 +89,61 @@ pub enum ParseError {
     EmptyHeader,
 }
 
+impl From<ParseError> for std::io::Error {
+    fn from(value: ParseError) -> Self {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, value)
+    }
+}
+
 impl Header {
+    pub fn new<P: AsRef<Path>>(file: P) -> Self {
+        let stat = fs::metadata(&file).unwrap();
+
+        let mut header = Self {
+            path: PathBuf::from(file.as_ref()),
+            type_flag: TypeFlag::from(&stat),
+            mode: stat.permissions(),
+            uid: stat.uid(),
+            gid: stat.gid(),
+            file_size: stat.size(),
+            mtime: DateTime::from_timestamp_secs(stat.mtime()).unwrap(),
+            ..Default::default()
+        };
+
+        let mut bytes = header.as_bytes();
+        bytes[148..156].fill(b' ');
+
+        let (sum_unsigned, _) = calculate_checksum(&bytes);
+        header.checksum = sum_unsigned;
+
+        header
+    }
+
+    pub fn as_bytes(&self) -> [u8; RECORD_SIZE] {
+        let mut buf = [0u8; RECORD_SIZE];
+
+        utils::put_string(&mut buf[FieldRange::Path], self.path.display());
+        utils::put_number(&mut buf[FieldRange::Mode], self.mode.mode());
+        utils::put_number(&mut buf[FieldRange::Uid], self.uid);
+        utils::put_number(&mut buf[FieldRange::Gid], self.gid);
+        utils::put_number(&mut buf[FieldRange::FileSize], self.file_size);
+        utils::put_number(&mut buf[FieldRange::Mtime], self.mtime.timestamp());
+        utils::put_number(&mut buf[FieldRange::Checksum], self.checksum);
+        buf[FieldRange::Typeflag][0] = self.type_flag.as_byte();
+        buf[FieldRange::Ustar].copy_from_slice(b"ustar\0");
+        buf[FieldRange::Version].copy_from_slice(b"00");
+        utils::put_string(&mut buf[FieldRange::Owner], self.owner().unwrap_or(" "));
+        utils::put_string(&mut buf[FieldRange::Group], self.group().unwrap_or(" "));
+
+        if let Some(link) = &self.linked_file {
+            utils::put_string(&mut buf[FieldRange::Linked], link);
+        } else {
+            buf[FieldRange::Linked].fill(b'\0');
+        }
+
+        buf
+    }
+
     pub fn parse(bytes: &[u8; RECORD_SIZE], long_path: Option<String>) -> Result<Self, ParseError> {
         if bytes.iter().all(|&b| b == 0) {
             return Err(ParseError::EmptyHeader);
@@ -253,17 +332,17 @@ impl Header {
     /// checksum both ways and accept the header if either computation matches.
     fn verify_checksum(&self, raw_header: &[u8; RECORD_SIZE]) -> bool {
         let mut raw_header: [u8; RECORD_SIZE] = *raw_header;
-        let checksum_bytes = &mut raw_header[148..156];
-        for b in checksum_bytes {
-            *b = b' ';
-        }
-
-        let checksum = self.checksum;
-        let sum_unsigned: u64 = raw_header.iter().map(|x| *x as u64).sum();
-        let sum_signed: i64 = raw_header.iter().map(|x| *x as i64).sum();
-
-        checksum as i64 == sum_signed || checksum == sum_unsigned
+        raw_header[148..156].fill(b' ');
+        let (sum_unsigned, sum_signed) = calculate_checksum(&raw_header);
+        self.checksum as i64 == sum_signed || self.checksum == sum_unsigned
     }
+}
+
+fn calculate_checksum(bytes: &[u8; RECORD_SIZE]) -> (u64, i64) {
+    assert!(bytes[FieldRange::Checksum].iter().all(|b| *b == b' '));
+    let sum_unsigned: u64 = bytes.iter().map(|x| *x as u64).sum();
+    let sum_signed: i64 = bytes.iter().map(|x| *x as i64).sum();
+    (sum_unsigned, sum_signed)
 }
 
 #[allow(dead_code)]
@@ -353,6 +432,7 @@ pub enum FieldRange {
 
 impl std::ops::Index<FieldRange> for [u8] {
     type Output = [u8];
+
     fn index(&self, index: FieldRange) -> &Self::Output {
         match index {
             FieldRange::Path => &self[0..100],
@@ -375,9 +455,33 @@ impl std::ops::Index<FieldRange> for [u8] {
     }
 }
 
+impl std::ops::IndexMut<FieldRange> for [u8] {
+    fn index_mut(&mut self, index: FieldRange) -> &mut [u8] {
+        match index {
+            FieldRange::Path => &mut self[0..100],
+            FieldRange::Mode => &mut self[100..108],
+            FieldRange::Uid => &mut self[108..116],
+            FieldRange::Gid => &mut self[116..124],
+            FieldRange::FileSize => &mut self[124..136],
+            FieldRange::Mtime => &mut self[136..148],
+            FieldRange::Checksum => &mut self[148..156],
+            FieldRange::Typeflag => &mut self[156..157],
+            FieldRange::Linked => &mut self[157..257],
+            FieldRange::Ustar => &mut self[257..263],
+            FieldRange::Version => &mut self[263..265],
+            FieldRange::Owner => &mut self[265..297],
+            FieldRange::Group => &mut self[297..329],
+            FieldRange::Major => &mut self[329..337],
+            FieldRange::Minor => &mut self[337..345],
+            FieldRange::FilenamePrefix => &mut self[345..500],
+        }
+    }
+}
+
 /// Its also compatible with the old pre-posix file flag
-#[derive(Debug, PartialEq, Copy, Clone)]
+#[derive(Debug, PartialEq, Copy, Clone, Default)]
 pub enum TypeFlag {
+    #[default]
     NormalFile,
     HardLink,
     SymLink,
@@ -402,6 +506,20 @@ impl From<TypeFlag> for String {
             TypeFlag::LongPathName => "???".into(),
             TypeFlag::GlobalExtHeader => unimplemented!("global extended header"),
             TypeFlag::ExtHeader => unimplemented!("extended header"),
+        }
+    }
+}
+
+impl From<&fs::Metadata> for TypeFlag {
+    fn from(value: &fs::Metadata) -> Self {
+        if value.is_file() {
+            Self::NormalFile
+        } else if value.is_dir() {
+            Self::Directory
+        } else if value.is_symlink() {
+            Self::SymLink
+        } else {
+            Self::NormalFile
         }
     }
 }
@@ -433,6 +551,21 @@ impl TypeFlag {
             b'L' => Ok(TypeFlag::LongPathName),
             b'A'..=b'Z' => Err(TypeFlagError::VendorExtension(byte)),
             _ => Err(TypeFlagError::UnrecognizedType(byte)),
+        }
+    }
+
+    pub fn as_byte(&self) -> u8 {
+        match *self {
+            TypeFlag::NormalFile => b'0',
+            TypeFlag::HardLink => b'1',
+            TypeFlag::SymLink => b'2',
+            TypeFlag::CharDev => b'3',
+            TypeFlag::BlockDev => b'4',
+            TypeFlag::Directory => b'5',
+            TypeFlag::Fifo => b'6',
+            TypeFlag::GlobalExtHeader => b'g',
+            TypeFlag::ExtHeader => b'x',
+            TypeFlag::LongPathName => b'L',
         }
     }
 }

@@ -56,22 +56,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_logging();
     let args = Args::parse();
 
-    match args.action {
-        Command::List { archive, long } => tar::list_archive(archive.as_path(), long)?,
+    let result = match args.action {
+        Command::List { archive, long } => tar::list_archive(archive.as_path(), long),
         Command::Extract { archive, output } => {
-            tar::extract_archive(archive.as_path(), output.as_path(), !args.quiet)?
+            tar::extract_archive(archive.as_path(), output.as_path(), !args.quiet)
         }
-        Command::Create { files: _, name: _ } => {
-            todo!("implemnent creating archive")
-        }
+        Command::Create { files, name } => tar::create_archive(&files, &name),
+    };
+
+    if let Err(err) = result {
+        log::error!("{}", err);
     }
 
     Ok(())
 }
 
 fn init_logging() {
-    let mut builder = env_logger::Builder::new();
-    builder
+    env_logger::Builder::new()
         .format(|buf, record| {
             let warn_style = buf.default_level_style(record.level());
             writeln!(
@@ -81,6 +82,6 @@ fn init_logging() {
                 record.args()
             )
         })
-        .filter_level(LevelFilter::Info)
+        .filter_level(LevelFilter::Debug)
         .init();
 }
