@@ -34,11 +34,16 @@ mod builder;
 mod header;
 mod utils;
 
-use log::info;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    fs::File,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+};
 
 // re-export names
 pub use archiver::Archiver;
+pub use builder::Builder;
 pub use header::Header;
 
 const RECORD_SIZE: usize = 512;
@@ -50,22 +55,78 @@ pub fn list_archive(file: &Path, verbose: bool) -> Result<(), std::io::Error> {
             format!("Cannot open archive '{}'", file.to_string_lossy()),
         ))
     } else {
-        let tar = Archiver::parse(file);
+        let tar = Archiver::parse(file)?;
         tar.print_files(verbose);
         Ok(())
     }
 }
 
 pub fn extract_archive(file: &Path, dest: &Path, verbose: bool) -> Result<(), std::io::Error> {
-    let mut tar = Archiver::parse(file);
+    let mut tar = Archiver::parse(file)?;
     tar.extract_to_dir(dest, verbose)?;
     if verbose {
-        info!("Extracted contents to '{}'", dest.display());
+        log::info!("Extracted contents to '{}'", dest.display());
     }
     Ok(())
 }
 
-#[allow(unused_variables)]
-pub fn create_archive(files: &[PathBuf]) -> Result<(), std::io::Error> {
-    todo!()
+pub fn create_archive(files: &[PathBuf], name: &Path) -> Result<(), std::io::Error> {
+    let out = File::create(name)?;
+    let mut builder = Builder::new(out);
+    let mut visited = HashSet::<u64>::new();
+
+    for file in files {
+        let inode = file.symlink_metadata()?.ino();
+
+        // skip already visited files
+        if !visited.insert(inode) {
+            log::debug!("({}) File '{}' was already visited ", inode, file.display());
+            continue;
+        }
+
+        match kind(file)? {
+            Kind::File => builder.add_file(file, &mut File::open(file)?)?,
+            Kind::Dir => builder.add_dir(file)?,
+            Kind::Symlink => builder.add_link(file)?,
+            other => unimplemented!("{:?} are not supported yet", other),
+        }
+    }
+
+    builder.add_trailing_zeros()?;
+    builder.flush()?;
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    File,
+    Dir,
+    Symlink,
+    BlockDevice,
+    CharDevice,
+    Fifo,
+    Socket,
+}
+
+fn kind(path: &Path) -> Result<Kind, std::io::Error> {
+    let ty = path.symlink_metadata()?.file_type();
+
+    Ok(if ty.is_file() {
+        Kind::File
+    } else if ty.is_dir() {
+        Kind::Dir
+    } else if ty.is_symlink() {
+        Kind::Symlink
+    } else if ty.is_block_device() {
+        Kind::BlockDevice
+    } else if ty.is_char_device() {
+        Kind::CharDevice
+    } else if ty.is_fifo() {
+        Kind::Fifo
+    } else if ty.is_socket() {
+        Kind::Socket
+    } else {
+        unreachable!()
+    })
 }

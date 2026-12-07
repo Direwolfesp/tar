@@ -29,8 +29,14 @@ struct FileInfo {
     offset: u64,
 }
 
+impl FileInfo {
+    pub fn kind(&self) -> TypeFlag {
+        self.header.type_flag
+    }
+}
+
 pub struct Archiver {
-    /// All parsed information of the fiele objects
+    /// All parsed information of the file objects
     files: Vec<FileInfo>,
     /// Name of the tar file
     archive: PathBuf,
@@ -38,8 +44,8 @@ pub struct Archiver {
 
 impl Archiver {
     /// Opens the Tar archive file and parses all file objects.
-    pub fn parse(filename: &Path) -> Self {
-        let mut file = File::open(filename).expect("cannot open archive file");
+    pub fn parse(filename: &Path) -> Result<Self, ParseError> {
+        let mut file = File::open(filename)?;
         let mut files: Vec<FileInfo> = Vec::new();
         let mut long_path: Option<String> = None; // will handle 'L' extension
 
@@ -51,7 +57,7 @@ impl Archiver {
             let header = match Header::parse(&record_buf, long_path) {
                 Ok(header) => header,
                 Err(ParseError::EmptyHeader) => break,
-                Err(e) => panic!("{}", e),
+                Err(err) => return Err(err),
             };
 
             if header.type_flag == TypeFlag::LongPathName {
@@ -80,10 +86,10 @@ impl Archiver {
             });
         }
 
-        Self {
+        Ok(Self {
             files,
             archive: PathBuf::from(filename),
-        }
+        })
     }
 
     /// Extract the archive contents into the given directory
@@ -123,12 +129,12 @@ impl Archiver {
     /// Extracts the given object to its corresponding file or directory.
     ///
     /// The destination dir is relative to cwd,
-    /// for further control use ```extract_to_dir``` function.
+    /// for further control use [`Self::extract_to_dir`] function.
     ///
     /// Is responsible for copying the contents from the archive and ensuring that
     /// the created file has the correct metadata.
     fn extract_object(&self, obj: &FileInfo) -> Result<(), std::io::Error> {
-        match obj.header.type_flag {
+        match obj.kind() {
             TypeFlag::NormalFile => {
                 let src = self.archive.as_path();
                 let dest = obj.header.path();
@@ -288,7 +294,8 @@ mod tests {
     fn printing_archive() {
         let tar = Archiver::parse(Path::new(
             "/home/dire/Documents/Coding/github/tar/test-data/zig_0_16_0.tar",
-        ));
+        ))
+        .unwrap();
 
         // TODO: pass this test
         assert_eq!(tar.files.len(), 20932);

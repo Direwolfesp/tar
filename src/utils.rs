@@ -1,3 +1,5 @@
+use std::{fmt, io::Write};
+
 /// Convert the ASCII bytes representing an octal number
 /// into a valid integer, stripping necessary
 /// NULL bytes at the end if necesary used in Tar fields.
@@ -8,6 +10,20 @@ pub fn get_number<T: num_traits::Num>(bytes: &[u8]) -> Option<T> {
     let bytes = rstrip(bytes)?;
     let v = bytes_to_str(bytes);
     T::from_str_radix(v, 8).ok()
+}
+
+pub fn put_number<T: fmt::Octal>(mut bytes: &mut [u8], num: T) {
+    write!(bytes, "{:o}", num).expect("write failed");
+}
+
+pub fn put_string<S: fmt::Display>(mut bytes: &mut [u8], value: S) {
+    write!(bytes, "{}", value).expect("write failed");
+}
+
+// TODO: refactor this API and all put_* methods, to return
+// errors
+pub fn put_bytes(mut bytes: &mut [u8], value: &[u8]) {
+    bytes.write_all(value).expect("write failed");
 }
 
 /// Convert the bytes into a valid String, stripping necessary
@@ -90,7 +106,11 @@ pub mod io {
         src_file.seek(SeekFrom::Start(src_offset))?;
         let mut src_file = src_file.take(src_length);
 
-        let mut dest_file = File::options().write(true).create(true).open(dest)?;
+        let mut dest_file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dest)?;
         dest_file.seek(SeekFrom::Start(dest_offset))?;
 
         io::copy(&mut src_file, &mut dest_file)
